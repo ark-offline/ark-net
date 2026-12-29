@@ -4,6 +4,7 @@ mod ark_client;
 mod guard;
 mod sanitizer;
 mod search;
+mod ui;
 
 use std::process::ExitCode;
 
@@ -14,9 +15,9 @@ use tokio::io::{stdin, stdout, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use crate::ark_client::{ArkClient, ArkClientError, DEFAULT_ARK_URL, DEFAULT_MODEL};
 use crate::guard::NetworkGuard;
 use crate::search::{SearchClient, SearchEngine, SearchError};
-
-const TOR_DEFAULT_PROXY: &str = "127.0.0.1:9050";
-const MULLVAD_DEFAULT_PROXY: &str = "10.64.0.1:1080";
+use crate::ui::{
+    UiConfig, UiProxyPreset, MULLVAD_DEFAULT_PROXY, TOR_BROWSER_DEFAULT_PROXY, TOR_DEFAULT_PROXY,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ProxyProfile {
@@ -62,13 +63,17 @@ struct Cli {
     #[arg(long, default_value_t = 5, value_name = "N")]
     max_results: usize,
 
-    /// Motor de búsqueda permitido (ddg-html o ddg-lite)
-    #[arg(long, value_enum, default_value_t = SearchEngine::DdgHtml)]
-    engine: SearchEngine,
+    /// Motor de búsqueda permitido (ddg-html o ddg-lite; default: ddg-lite en GUI, ddg-html en CLI)
+    #[arg(long, value_enum)]
+    engine: Option<SearchEngine>,
 
     /// Mostrar los snippets sanitizados antes de enviarlos a Ark
     #[arg(short = 'v', long, default_value_t = false)]
     verbose: bool,
+
+    /// Ejecutar en modo CLI interactivo en lugar de abrir la interfaz gráfica
+    #[arg(long, default_value_t = false)]
+    cli: bool,
 }
 
 #[derive(Debug, Error)]
@@ -84,6 +89,48 @@ enum AppError {
 
     #[error("Error de entrada/salida en consola: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("Error iniciando la interfaz gráfica: {0}")]
+    Gui(String),
+}
+
+fn resolve_engine(cli: &Cli) -> SearchEngine {
+    cli.engine.unwrap_or(if cli.cli {
+        SearchEngine::DdgHtml
+    } else {
+        SearchEngine::DdgLite
+    })
+}
+
+fn resolve_ui_proxy(cli: &Cli) -> (UiProxyPreset, String) {
+    match (cli.proxy, cli.proxy_addr.as_deref()) {
+        (ProxyProfile::Tor, None) | (ProxyProfile::Tor, Some(TOR_DEFAULT_PROXY)) => {
+            (UiProxyPreset::Tor, String::new())
+        }
+        (ProxyProfile::Tor, Some(TOR_BROWSER_DEFAULT_PROXY)) => {
+            (UiProxyPreset::TorBrowser, String::new())
+        }
+        (ProxyProfile::Tor, Some(addr)) => (UiProxyPreset::Custom, addr.to_string()),
+        (ProxyProfile::Mullvad, None) | (ProxyProfile::Mullvad, Some(MULLVAD_DEFAULT_PROXY)) => {
+            (UiProxyPreset::Mullvad, String::new())
+        }
+        (ProxyProfile::Mullvad, Some(addr)) => (UiProxyPreset::Custom, addr.to_string()),
+        (ProxyProfile::Custom, Some(addr)) => (UiProxyPreset::Custom, addr.to_string()),
+        (ProxyProfile::Custom, None) => (UiProxyPreset::Custom, String::new()),
+    }
+}
+
+fn build_ui_config(cli: &Cli) -> UiConfig {
+    let (proxy_preset, custom_proxy_addr) = resolve_ui_proxy(cli);
+    UiConfig {
+        proxy_preset,
+        custom_proxy_addr,
+        engine: resolve_engine(cli),
+        ark_url: cli.ark_url.clone(),
+        model: cli.model.clone(),
+        max_results: cli.max_results,
+        verbose: cli.verbose,
+    }
 }
 
 fn resolve_proxy_addr(cli: &Cli) -> Result<String, AppError> {
@@ -111,21 +158,24 @@ fn is_confirmed(input: &str) -> bool {
     )
 }
 
-async fn run() -> Result<(), AppError> {
-    let cli = Cli::parse();
+async fn run_cli(cli: Cli) -> Result<(), AppError> {
     let proxy_addr = resolve_proxy_addr(&cli)?;
+    let engine = resolve_engine(&cli);
 
-    let search_client = SearchClient::new(&proxy_addr, cli.engine)?;
+    let search_client = SearchClient::new(&proxy_addr, engine)?;
     let ark_client = ArkClient::new(&cli.ark_url, &cli.model)?;
     let mut guard = NetworkGuard::new(&proxy_addr);
 
-    println!("ark-net v0.1 — Sidecar de red aislado");
+    println!(
+        "ark-net v{} — Sidecar de red aislado",
+        env!("CARGO_PKG_VERSION")
+    );
     println!(
         "  Proxy ({}): {} (DNS remoto forzado)",
         cli.proxy,
         search_client.proxy_uri()
     );
-    println!("  Buscador ({}): {}", cli.engine, search_client.endpoint());
+    println!("  Buscador ({}): {}", engine, search_client.endpoint());
     println!(
         "  Kill Switch: verificación TCP en {} (sin fallback directo)",
         guard.proxy_addr()
@@ -175,7 +225,7 @@ async fn run() -> Result<(), AppError> {
             "\nConsulta exacta que saldrá por {}:",
             search_client.proxy_uri()
         );
-        println!("  Destino ({}): {}", cli.engine, search_client.endpoint());
+        println!("  Destino ({}): {}", engine, search_client.endpoint());
         println!("  Query:   {query}");
         out.write_all("¿Confirmar envío? [S/n]: ".as_bytes())
             .await?;
@@ -234,9 +284,22 @@ async fn run() -> Result<(), AppError> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn run() -> Result<(), AppError> {
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    if cli.cli {
+        runtime.block_on(run_cli(cli))
+    } else {
+        let ui_config = build_ui_config(&cli);
+        ui::run_gui(ui_config, runtime).map_err(AppError::Gui)
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("Error: {err}");
@@ -256,27 +319,61 @@ mod tests {
             ark_url: DEFAULT_ARK_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
             max_results: 5,
-            engine: SearchEngine::DdgHtml,
+            engine: None,
             verbose: false,
+            cli: true,
         }
     }
 
     #[test]
-    fn parses_engine_and_verbose_flags() {
-        let default_cli = Cli::try_parse_from(["ark-net"]).expect("CLI por defecto válida");
-        assert_eq!(default_cli.engine, SearchEngine::DdgHtml);
-        assert!(!default_cli.verbose);
+    fn parses_engine_cli_and_verbose_flags() {
+        let default_gui = Cli::try_parse_from(["ark-net"]).expect("CLI GUI por defecto válida");
+        assert!(!default_gui.cli);
+        assert_eq!(resolve_engine(&default_gui), SearchEngine::DdgLite);
+        assert!(!default_gui.verbose);
 
-        let lite_verbose_short = Cli::try_parse_from(["ark-net", "--engine", "ddg-lite", "-v"])
-            .expect("CLI con ddg-lite y -v válida");
-        assert_eq!(lite_verbose_short.engine, SearchEngine::DdgLite);
+        let default_cli = Cli::try_parse_from(["ark-net", "--cli"]).expect("CLI con --cli válida");
+        assert!(default_cli.cli);
+        assert_eq!(resolve_engine(&default_cli), SearchEngine::DdgHtml);
+
+        let lite_verbose_short =
+            Cli::try_parse_from(["ark-net", "--cli", "--engine", "ddg-lite", "-v"])
+                .expect("CLI con ddg-lite y -v válida");
+        assert_eq!(resolve_engine(&lite_verbose_short), SearchEngine::DdgLite);
         assert!(lite_verbose_short.verbose);
 
         let html_verbose_long =
             Cli::try_parse_from(["ark-net", "--engine", "ddg-html", "--verbose"])
                 .expect("CLI con ddg-html y --verbose válida");
-        assert_eq!(html_verbose_long.engine, SearchEngine::DdgHtml);
+        assert_eq!(resolve_engine(&html_verbose_long), SearchEngine::DdgHtml);
         assert!(html_verbose_long.verbose);
+    }
+
+    #[test]
+    fn builds_ui_config_with_expected_proxy_presets() {
+        let tor_browser = Cli::try_parse_from(["ark-net", "--proxy-addr", "127.0.0.1:9150"])
+            .expect("tor browser válido");
+        let cfg = build_ui_config(&tor_browser);
+        assert_eq!(cfg.proxy_preset, UiProxyPreset::TorBrowser);
+        assert_eq!(cfg.engine, SearchEngine::DdgLite);
+
+        let mullvad = Cli::try_parse_from(["ark-net", "--proxy", "mullvad"]).expect("mullvad");
+        assert_eq!(
+            build_ui_config(&mullvad).proxy_preset,
+            UiProxyPreset::Mullvad
+        );
+
+        let custom = Cli::try_parse_from([
+            "ark-net",
+            "--proxy",
+            "custom",
+            "--proxy-addr",
+            "1.2.3.4:1080",
+        ])
+        .expect("custom válido");
+        let custom_cfg = build_ui_config(&custom);
+        assert_eq!(custom_cfg.proxy_preset, UiProxyPreset::Custom);
+        assert_eq!(custom_cfg.custom_proxy_addr, "1.2.3.4:1080");
     }
 
     #[test]
